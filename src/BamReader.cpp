@@ -29,6 +29,13 @@ bool BamReader::Open(const std::string& path) {
   hdr_ = BamHeader(r); // copies it over to BamHeader
   bam_hdr_destroy(r);  // deletes it since already just copied it over  
 
+  // if a reference was supplied (CRAM decoding), attach it now
+  if (!cram_reference_.empty()) {
+    const std::string fai = cram_reference_ + ".fai";
+    if (hts_set_fai_filename(fp_.get(), fai.c_str()) < 0)
+      std::cerr << "BamReader::Open - failed to set reference '" << cram_reference_ << "'" << std::endl;
+  }
+
   // Load index for random access
   idx_.reset(sam_index_load(fp_.get(), path.c_str()));
   // iterator remains null until SetRegion/SetRegions
@@ -129,7 +136,7 @@ std::optional<BamRecord> BamReader::Next() {
         }
         // Try reading from the newly armed iterator
         ret = sam_itr_next(fp_.get(), itr_.get(), raw);
-        if (ret > 0) 
+        if (ret >= 0) 
           break;
         ++region_idx_;
       }
@@ -164,6 +171,13 @@ std::optional<BamRecord> BamReader::Next() {
     }
     
     cram_reference_ = cram;
+
+    // file is already open, so attach the reference right away
+    if (fp_) {
+      const std::string fai = cram_reference_ + ".fai";
+      if (hts_set_fai_filename(fp_.get(), fai.c_str()) < 0)
+	throw std::runtime_error("Failed to set reference '" + cram + "' (is it indexed with samtools faidx?)");
+    }
   }
 
   std::string BamReader::PrintRegions() const {

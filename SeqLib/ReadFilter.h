@@ -313,8 +313,11 @@ class AbstractRule {
   /** Query a read against this rule. If the
    * read passes this rule, return true.
    * @param r An aligned sequencing read to query against filter
+   * @param trimmed Optional quality-trimmed sequence of r. If supplied, the
+   * length, clip and motif rules are evaluated against it rather than
+   * against the full read sequence.
    */
-  bool isValid(const BamRecord &r);
+  bool isValid(const BamRecord &r, const std::string* trimmed = nullptr);
 
   /** Supply the rule parameters with a JSON
    * @param value JSON object created by parsing a string
@@ -420,8 +423,9 @@ class ReadFilter {
    * @param r A read to query
    * @note If this is an excluder rule, then this
    * returns false if the read passes the filter
+   * @param trimmed Optional quality-trimmed sequence of r (see AbstractRule::isValid)
    */
-  bool isValid(const BamRecord &r);
+  bool isValid(const BamRecord &r, const std::string* trimmed = nullptr);
 
   /** Add a rule to this filter. A read must pass all 
    * of the rules contained in this filter to pass 
@@ -520,8 +524,10 @@ class ReadFilterCollection {
   void addGlobalRule(const std::string& rule);
 
   /** Query a read to see if it passes any one of the
-   * filters contained in this collection */
-  bool isValid(const BamRecord &r);
+   * filters contained in this collection 
+   * @param trimmed Optional quality-trimmed sequence of r (see AbstractRule::isValid)
+   */
+  bool isValid(const BamRecord &r, const std::string* trimmed = nullptr);
   
   /** Print some basic information about this object */
   friend std::ostream& operator<<(std::ostream& out, const ReadFilterCollection &mr);

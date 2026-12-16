@@ -37,10 +37,16 @@ namespace SeqLib {
     if (!fop)
       return false;
 
+    // Push out what is still buffered while we can still see whether it
+    // worked (sam_close below is called by the deleter, and its status is lost)
+    bool ok = true;
+    if (fop->format.format == bam && fop->is_write && fop->fp.bgzf)
+      ok = bgzf_flush(fop->fp.bgzf) == 0;
+
     fop.reset(); //tr1 compatible
     //fop = NULL; // this clears shared_ptr, calls sam_close (c++11)
 
-    return true;
+    return ok;
   }
 
 bool BamWriter::BuildIndex() const {
@@ -138,28 +144,17 @@ bool BamWriter::SetCramReference(const std::string& ref) {
   if (ref.empty())
     return false;
   
-  // need to open reference for CRAM writing
-  char *fn_list = 0;
-  fn_list = (char*)calloc(strlen(ref.c_str()) + 5, 1);
-  strcat(strcpy(fn_list, ref.c_str()), ".fai");
-  if (access(fn_list, R_OK) == -1) { // fn_list is unreadable
-    std::cerr << "ERROR: Cannot read the index file for CRAM read/write" << std::endl;
+  // need the index of the reference for CRAM writing
+  const std::string fai = ref + ".fai";
+  if (!read_access_test(fai)) {
+    std::cerr << "ERROR: Cannot read the index file for CRAM read/write: " << fai << std::endl;
+    return false;
   }
-  
-  if (fn_list) {
 
-    // in theory hts_set_fai_filename should give back < 0
-    // if fn_list not there, but it doesnt
-    if (!read_access_test(std::string(fn_list)))
-      return false;
-	
-    int status = hts_set_fai_filename(fop.get(), fn_list); 
-    if (status < 0) {
-      fprintf(stderr, "Failed to use reference \"%s\".\n", fn_list);
-      return false;
-    }
-  } else {
-    std::cerr << "Failed to get the reference for CRAM compression" << std::endl;
+  // in theory hts_set_fai_filename should give back < 0
+  // if the index is not there, but it doesnt
+  if (hts_set_fai_filename(fop.get(), fai.c_str()) < 0) {
+    std::cerr << "Failed to use reference \"" << fai << "\"." << std::endl;
     return false;
   }
 

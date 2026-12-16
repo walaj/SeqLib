@@ -1,6 +1,7 @@
 #include "SeqLib/ReadFilter.h"
 
 #include <cassert>
+#include <algorithm>
 #include "htslib/khash.h"
 
 //#define QNAME "D0EN0ACXX111207:7:2306:6903:136511"
@@ -30,7 +31,7 @@ namespace SeqLib {
       ;
   }
 
-bool ReadFilter::isValid(const BamRecord &r) {
+bool ReadFilter::isValid(const BamRecord &r, const std::string* trimmed) {
 
   // empty default is pass
   if (!m_abstract_rules.size())
@@ -38,7 +39,7 @@ bool ReadFilter::isValid(const BamRecord &r) {
 
   for (std::vector<AbstractRule>::iterator it = m_abstract_rules.begin(); 
        it != m_abstract_rules.end(); ++it) 
-    if (it->isValid(r)) {
+    if (it->isValid(r, trimmed)) {
       ++it->m_count; //update this rule counter
       ++m_count;
        return true; // it is includable in at least one. 
@@ -50,11 +51,9 @@ bool ReadFilter::isValid(const BamRecord &r) {
 
   int FlagRule::parse_json_int(const Json::Value& v) {
     
-    if (v.asInt())
+    if (v.isIntegral())
       return v.asInt();
-    else
-      throw std::invalid_argument("Failed to parse int tag in JSON");
-    return 0;
+    throw std::invalid_argument("Failed to parse int tag in JSON");
   }
 
   bool convert_to_bool(const Json::Value& value, const std::string& name) {
@@ -85,7 +84,45 @@ bool ReadFilter::isReadOverlappingRegion(const BamRecord &r) const {
   
   if (!m_applies_to_mate)
     return false;
-  if (m_grv.CountOverlaps(GenomicRegion(r.MateChrID(), r.MatePosition(), r.MatePosition() + r.Length())))
+
+  // No mate, or the mate has no position
+  if (r.MateChrID() < 0 || r.MatePosition() < 0)
+    return false;
+
+  // The record does not store where the alignment of the mate ends.
+  // Take it from the mate CIGAR (MC tag) if there is one. Otherwise assume
+  // that the mate aligns over a full read length, but not past the end of
+  // the template (TLEN), which keeps soft-clipped mates of short fragments
+  // from reaching into regions that they do not align to.
+  const int32_t mate_start = r.MatePosition();
+  int32_t mate_end = mate_start + std::max(r.Length(), 1);
+
+  std::string mc;
+  int32_t mc_ref_len = 0;
+  if (r.GetZTag("MC", mc)) {
+    int32_t n = 0;
+    for (size_t i = 0; i < mc.size(); ++i) {
+      const char c = mc[i];
+      if (c >= '0' && c <= '9') {
+	n = n * 10 + (c - '0');
+      } else {
+	if (c == 'M' || c == 'D' || c == 'N' || c == '=' || c == 'X')
+	  mc_ref_len += n;
+	n = 0;
+      }
+    }
+  }
+
+  if (mc_ref_len > 0) {
+    mate_end = mate_start + mc_ref_len;
+  } else if (r.MateChrID() == r.ChrID() && r.InsertSize() != 0) {
+    const int32_t tlen = r.InsertSize() < 0 ? -r.InsertSize() : r.InsertSize();
+    const int32_t template_end = std::min(r.Position(), mate_start) + tlen;
+    if (template_end > mate_start)
+      mate_end = std::min(mate_end, template_end);
+  }
+
+  if (m_grv.CountOverlaps(GenomicRegion(r.MateChrID(), mate_start, mate_end)))
     return true;
 
   return false;
@@ -93,7 +130,7 @@ bool ReadFilter::isReadOverlappingRegion(const BamRecord &r) const {
 
 // checks which rule a read applies to (using the hiearchy stored in m_regions).
 // if a read does not satisfy a rule it is excluded.
-  bool ReadFilterCollection::isValid(const BamRecord &r) {
+  bool ReadFilterCollection::isValid(const BamRecord &r, const std::string* trimmed) {
 
   ++m_count_seen;
 
@@ -114,7 +151,7 @@ bool ReadFilter::isReadOverlappingRegion(const BamRecord &r) const {
 	continue;
     
     // check the region with all its rules
-      if (it->isValid(r)) {
+      if (it->isValid(r, trimmed)) {
      
       // if this is excluder region, exclude read
       if (it->excluder)
@@ -203,8 +240,26 @@ bool ReadFilter::isReadOverlappingRegion(const BamRecord &r) const {
 
       ReadFilter mr;
       
+      // a region has to be a JSON object
+      if (!regions->isObject())
+	throw std::invalid_argument("ERROR: each region of the JSON script must be an object, e.g. {\"\":{\"rules\":[{\"mapq\":30}]}}");
+
+      // warn about keys that are not used (e.g. misspelled)
+      {
+	static const char* known_region[] = { "region", "pad", "matelink", "matelinked", "exclude", "rules" };
+	std::vector<std::string> keys = regions->getMemberNames();
+	for (std::vector<std::string>::const_iterator k = keys.begin(); k != keys.end(); ++k) {
+	  bool found = false;
+	  for (size_t j = 0; j < sizeof(known_region) / sizeof(known_region[0]); ++j)
+	    if (*k == known_region[j])
+	      found = true;
+	  if (!found)
+	    std::cerr << "WARNING: ignoring unknown key \"" << *k << "\" in region of JSON" << std::endl;
+	}
+      }
+
       // check if mate applies
-      mr.m_applies_to_mate = convert_to_bool(*regions, "matelink");
+      mr.m_applies_to_mate = convert_to_bool(*regions, "matelink") || convert_to_bool(*regions, "matelinked");
 
       // check for region padding
       int pad = regions->get("pad", 0).asInt();
@@ -222,6 +277,9 @@ bool ReadFilter::isReadOverlappingRegion(const BamRecord &r) const {
 	mr.m_grv.clear(); // ensure it is whole-genome
       else {
 	GRC regr(reg, hdr);
+	// an empty region would silently turn into a whole-genome rule
+	if (!regr.size())
+	  throw std::invalid_argument("ERROR: no regions could be read from \"" + reg + "\" (given as a region in the JSON script)");
 	regr.Pad(pad);
 	mr.setRegions(regr);
       }
@@ -358,16 +416,26 @@ std::ostream& operator<<(std::ostream &out, const ReadFilter &mr) {
     if (value.isMember("anyflag"))
       setAnyOnFlag(parse_json_int(value.get("anyflag", null)));
     if (value.isMember("!anyflag"))
-      setAnyOffFlag(m_any_off_flag = parse_json_int(value.get("!anyflag", null)));
+      setAnyOffFlag(parse_json_int(value.get("!anyflag", null)));
+    // shorthand: "flag" are the bits that must all be on, "!flag" the bits that must all be off
+    if (value.isMember("flag"))
+      setAllOnFlag(parse_json_int(value.get("flag", null)));
+    if (value.isMember("!flag"))
+      setAnyOffFlag(parse_json_int(value.get("!flag", null)));
     
     // have to set the every if find flag so that rule knows it cant skip checking
     if (dup.parseJson(value, "duplicate")) every = false;
     if (supp.parseJson(value, "supplementary")) every = false;
+    if (supp.parseJson(value, "supp")) every = false;
     if (qcfail.parseJson(value, "qcfail")) every = false;
     if (hardclip.parseJson(value, "hardclip")) every = false;
+    if (paired.parseJson(value, "paired")) every = false;
     if (fwd_strand.parseJson(value, "fwd_strand")) every = false;
+    if (rev_strand.parseJson(value, "rev_strand")) every = false;
     if (mate_rev_strand.parseJson(value, "mate_rev")) every = false;
     if (mate_fwd_strand.parseJson(value, "mate_fwd")) every = false;
+    if (mate_rev_strand.parseJson(value, "mate_rev_strand")) every = false;
+    if (mate_fwd_strand.parseJson(value, "mate_fwd_strand")) every = false;
     if (mate_mapped.parseJson(value, "mate_mapped")) every = false;
     if (mapped.parseJson(value, "mapped")) every = false;
     if (ff.parseJson(value, "ff")) every = false;
@@ -427,6 +495,26 @@ std::ostream& operator<<(std::ostream &out, const ReadFilter &mr) {
     for (std::vector<std::string>::const_iterator i = mn.begin(); i != mn.end(); ++i)
       id += *i + ";";
 
+    // a misspelled key would otherwise silently be a rule that does nothing
+    static const char* known[] = {
+      "rg", "isize", "mapq", "length", "len", "clip", "nbases", "ins", "del", "nm", "xp",
+      "subsample", "motif", "!motif", "allflag", "!allflag", "anyflag", "!anyflag", "flag", "!flag",
+      "duplicate", "supplementary", "supp", "qcfail", "hardclip", "paired",
+      "fwd_strand", "rev_strand", "mate_fwd", "mate_rev", "mate_fwd_strand", "mate_rev_strand",
+      "mate_mapped", "mapped", "ff", "fr", "rf", "rr", "ic" };
+    for (std::vector<std::string>::const_iterator i = mn.begin(); i != mn.end(); ++i) {
+      if (*i == "phred") {
+	std::cerr << "WARNING: \"phred\" is not applied per rule. Set the base-quality trimming for the whole run instead (variant --min-phred)" << std::endl;
+	continue;
+      }
+      bool found = false;
+      for (size_t k = 0; k < sizeof(known) / sizeof(known[0]); ++k)
+	if (*i == known[k])
+	  found = true;
+      if (!found)
+	std::cerr << "WARNING: ignoring unknown rule \"" << *i << "\" in JSON" << std::endl;
+    }
+
     // not necessary, not c++98 compatible
     //if (id.length())
     //  id.pop_back();
@@ -437,6 +525,7 @@ std::ostream& operator<<(std::ostream &out, const ReadFilter &mr) {
     isize.parseJson(value, "isize");
     mapq.parseJson(value, "mapq");
     len.parseJson(value, "length");
+    len.parseJson(value, "len");
     clip.parseJson(value, "clip");
     nbases.parseJson(value, "nbases");
     ins.parseJson(value, "ins");
@@ -454,7 +543,7 @@ std::ostream& operator<<(std::ostream &out, const ReadFilter &mr) {
 
 
     // main function for determining if a read is valid
-    bool AbstractRule::isValid(const BamRecord &r) {
+    bool AbstractRule::isValid(const BamRecord &r, const std::string* trimmed) {
     
       DEBUGIV(r, "starting AR:isValid")
 
@@ -508,16 +597,18 @@ std::ostream& operator<<(std::ostream &out, const ReadFilter &mr) {
 
     DEBUGIV(r, "cigar pass")
 
-    // Sequence length from the BAM core struct — no string allocation.
-    // r.Length() == b->core.l_qseq, identical to the old r.Sequence().length()
-    // since no trimming is applied.
-    const int32_t seq_len = r.Length();
+    // Sequence length from the BAM core struct — no string allocation —
+    // unless the caller supplied a quality-trimmed sequence, in which
+    // case length / clip / motif are evaluated against the trimmed read.
+    const int32_t seq_len = trimmed ? static_cast<int32_t>(trimmed->length()) : r.Length();
 
 #ifdef HAVE_C11
-    // Aho-Corasick motif match needs the actual sequence string
+    // Aho-Corasick motif match needs the actual sequence string.
+    // An inverted dictionary ("!motif") passes only reads with NO hit.
     if (aho.count) {
-      if (!aho.QueryText(r.Sequence()))
-      return false;
+      const bool hit = aho.QueryText(trimmed ? *trimmed : r.Sequence()) > 0;
+      if (hit == aho.inv)
+	return false;
       DEBUGIV(r, "aho pass")
     }
 #endif
@@ -531,8 +622,11 @@ std::ostream& operator<<(std::ostream &out, const ReadFilter &mr) {
       DEBUGIV(r, "NM pass")
     }
 
-    // check the N bases
+    // check the N bases: both the number of N in the sequence, and the
+    // largest skipped region (N) of the CIGAR, as for spliced RNA reads
     if (!nbases.isEvery()) {
+      if (!nbases.isValid(r.MaxNBases()))
+	return false;
       size_t n = r.CountNBases();
       if (!nbases.isValid(n))
 	return false;
@@ -546,19 +640,27 @@ std::ostream& operator<<(std::ostream &out, const ReadFilter &mr) {
     }
 
     // check for valid clip
-    int new_clipnum = r.NumClip(); // no trimming → clip count is just NumClip()
+    // clipped bases, minus any that were removed by quality trimming
+    int new_clipnum = r.NumClip() - (r.Length() - seq_len);
     if (!clip.isValid(new_clipnum)) {
       return false;
       DEBUGIV(r, "clip pass with clip size " + tostring(new_clipnum))
     }
 
-    // check for secondary alignments
-    /*    if (!xp.isEvery()) {
-      if (!xp.isValid(r.CountBWASecondaryAlignments())) {
+    // check the number of chimeric (split) alignments, as listed in the
+    // SA tag (or the XP tag for bwa mem before v0.7.5)
+    if (!xp.isEvery()) {
+      int xp_count = 0;
+      std::string tagval;
+      if (r.GetZTag("SA", tagval))
+	xp_count += std::count(tagval.begin(), tagval.end(), ';');
+      tagval.clear();
+      if (r.GetZTag("XP", tagval))
+	xp_count += std::count(tagval.begin(), tagval.end(), ';');
+      if (!xp.isValid(xp_count))
 	return false;
-      }
       DEBUGIV(r, "XP pass")
-      }*/
+    }
 
     DEBUGIV(r, "**** READ ACCEPTED IN AR:ISVALID")
     return true;
@@ -592,8 +694,28 @@ std::ostream& operator<<(std::ostream &out, const ReadFilter &mr) {
     if (!dup.isNA()) 
       if ((dup.isOff() && r.DuplicateFlag()) || (dup.isOn() && !r.DuplicateFlag()))
       return false;
-  if (!supp.isNA()) 
-    if ((supp.isOff() && r.SecondaryFlag()) || (supp.isOn() && !r.SecondaryFlag()))
+  // "supplementary" is any alignment that is not the primary one
+  if (!supp.isNA()) {
+    const bool nonprimary = r.SecondaryFlag() || r.SupplementaryFlag();
+    if ((supp.isOff() && nonprimary) || (supp.isOn() && !nonprimary))
+      return false;
+  }
+  if (!paired.isNA())
+    if ((paired.isOff() && r.PairedFlag()) || (paired.isOn() && !r.PairedFlag()))
+      return false;
+  // strand of the read
+  if (!fwd_strand.isNA())
+    if ((fwd_strand.isOff() && !r.ReverseFlag()) || (fwd_strand.isOn() && r.ReverseFlag()))
+      return false;
+  if (!rev_strand.isNA())
+    if ((rev_strand.isOff() && r.ReverseFlag()) || (rev_strand.isOn() && !r.ReverseFlag()))
+      return false;
+  // strand of the mate
+  if (!mate_fwd_strand.isNA())
+    if ((mate_fwd_strand.isOff() && !r.MateReverseFlag()) || (mate_fwd_strand.isOn() && r.MateReverseFlag()))
+      return false;
+  if (!mate_rev_strand.isNA())
+    if ((mate_rev_strand.isOff() && r.MateReverseFlag()) || (mate_rev_strand.isOn() && !r.MateReverseFlag()))
       return false;
   if (!qcfail.isNA())
     if ((qcfail.isOff() && r.QCFailFlag()) || (qcfail.isOn() && !r.QCFailFlag()))
@@ -859,7 +981,7 @@ std::ostream& operator<<(std::ostream &out, const Range &r) {
   void AbstractRule::parseSubLine(const Json::Value& value) {
     Json::Value null(Json::nullValue);
     if (value.get("subsample", null) != null) 
-      subsam_frac = value.get("subample", null).asDouble();
+      subsam_frac = value.get("subsample", null).asDouble();
   }
   
 GRC ReadFilterCollection::getAllRegions() const

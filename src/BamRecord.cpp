@@ -389,33 +389,25 @@ namespace SeqLib {
   void BamRecord::SetSequence(std::string_view seq) {
     if (!b) return;
     
-    // old sequence lengths and offsets
-    size_t oldSeqBases = static_cast<size_t>(b->core.l_qseq);
-    size_t oldSeqBytes = (oldSeqBases + 1) / 2 + oldSeqBases;
-    size_t dataHeaderSize = static_cast<size_t>(b->core.l_qname) + b->core.n_cigar * sizeof(uint32_t);
-    size_t oldAuxSpot = dataHeaderSize + oldSeqBytes;
-    size_t oldAuxLen = static_cast<size_t>(bam_get_l_aux(b)) + oldSeqBytes;
+    // layout of bam1_t::data is: qname | cigar | seq (4-bit packed) | qual | aux
+    const size_t headSize    = static_cast<size_t>(b->core.l_qname) + b->core.n_cigar * sizeof(uint32_t);
+    const size_t oldSeqBases = static_cast<size_t>(b->core.l_qseq);
+    const size_t oldSeqBytes = (oldSeqBases + 1) / 2 + oldSeqBases; // packed seq + qual
+    const size_t auxLen      = static_cast<size_t>(b->l_data) - headSize - oldSeqBytes;
     
-    // new sequence lengths
-    size_t newSeqBases = seq.size();
-    size_t newSeqBytes = (newSeqBases + 1) / 2 + newSeqBases;
+    const size_t newSeqBases = seq.size();
+    const size_t newSeqBytes = (newSeqBases + 1) / 2 + newSeqBases;
+    const size_t newSize     = headSize + newSeqBytes + auxLen;
     
-    // compute new overall buffer size
-    size_t newSize = dataHeaderSize + newSeqBytes + (b->l_data - (dataHeaderSize + oldSeqBytes));
+    uint8_t* newData = reinterpret_cast<uint8_t*>(std::calloc(newSize ? newSize : 1, 1));
+    if (!newData)
+      throw std::bad_alloc();
     
-    // backup old data
-    uint8_t* oldData = reinterpret_cast<uint8_t*>(std::malloc(b->l_data));
-    std::memcpy(oldData, b->data, b->l_data);
-    
-    // reallocate data buffer
-    std::free(b->data);
-    b->data = reinterpret_cast<uint8_t*>(std::calloc(newSize, 1));
-    
-    // copy header (qname + CIGAR)
-    std::memcpy(b->data, oldData, dataHeaderSize);
+    // copy qname + CIGAR
+    std::memcpy(newData, b->data, headSize);
     
     // encode new sequence in 4-bit packed format
-    uint8_t* seqPtr = b->data + dataHeaderSize;
+    uint8_t* seqPtr = newData + headSize;
     for (size_t i = 0; i < newSeqBases; ++i) {
       uint8_t code = 15;
       switch (seq[i]) {
@@ -424,25 +416,20 @@ namespace SeqLib {
       case 'G': code = 4; break;
       case 'T': code = 8; break;
       }
-      size_t byteIdx = i / 2;
-      size_t shift = ((~i & 1) << 2);
-      seqPtr[byteIdx] &= static_cast<uint8_t>(~(0xF << shift));
-      seqPtr[byteIdx] |= static_cast<uint8_t>(code << shift);
+      seqPtr[i / 2] |= static_cast<uint8_t>(code << ((~i & 1) << 2));
     }
     
-    // update header fields
-    b->core.l_qseq = static_cast<int>(newSeqBases);
-    b->l_data = static_cast<int>(newSize);
-    b->m_data = b->l_data;
-    
-    // null-quality marker
-    if (uint8_t* qual = bam_get_qual(b)) qual[0] = 0xFF;
+    // the old base qualities no longer apply: mark them all as missing (0xff)
+    std::memset(seqPtr + (newSeqBases + 1) / 2, 0xff, newSeqBases);
     
     // copy auxiliary tags
-    if (uint8_t* aux = bam_get_aux(b))
-      std::memcpy(aux, oldData + oldAuxSpot, oldAuxLen);
+    std::memcpy(newData + headSize + newSeqBytes, b->data + headSize + oldSeqBytes, auxLen);
     
-    std::free(oldData);
+    std::free(b->data);
+    b->data = newData;
+    b->core.l_qseq = static_cast<int>(newSeqBases);
+    b->l_data = static_cast<int>(newSize);
+    b->m_data = static_cast<uint32_t>(newSize ? newSize : 1);
   }
 
   void BamRecord::SetQname(std::string_view name) {
@@ -478,6 +465,8 @@ namespace SeqLib {
   }
 
   void BamRecord::SetQualities(std::string_view quals, int offset) {
+    if (!b) return;
+    
     // If non empty, must match sequence length
     auto qlen = static_cast<size_t>(b->core.l_qseq);
     if (!quals.empty() && quals.size() != qlen) {
@@ -486,8 +475,8 @@ namespace SeqLib {
     
     uint8_t* out = bam_get_qual(b);
     if (quals.empty()) {
-      // signal no qualities in BAM by writing a 0-qual byte
-      out[0] = 0;
+      // BAM marks missing qualities by setting every one of them to 0xff
+      std::memset(out, 0xff, qlen);
       return;
     }
     
@@ -1014,6 +1003,15 @@ namespace SeqLib {
     uint32_t best = 0;
     for (const auto& f : GetCigar()) {
       if (f.Type() == 'I')
+	best = std::max(best, f.Length());
+    }
+    return best;
+  }
+  
+  uint32_t BamRecord::MaxNBases() const {
+    uint32_t best = 0;
+    for (const auto& f : GetCigar()) {
+      if (f.Type() == 'N')
 	best = std::max(best, f.Length());
     }
     return best;
