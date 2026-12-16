@@ -467,6 +467,9 @@ class BamRecord {
   /** Return the max single deletion size on this cigar */
   uint32_t MaxDeletionBases() const;
 
+  /** Get the max skipped-region (CIGAR "N", e.g. an intron of a spliced read) length on the cigar */
+  uint32_t MaxNBases() const;
+
   /** Get the number of matched bases in this alignment */
   uint32_t NumMatchBases() const;
 

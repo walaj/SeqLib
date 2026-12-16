@@ -55,7 +55,7 @@ class BamWriter  {
 
   /** Close a file explitily. This is required before indexing with makeIndex.
    * @note If not called, BAM will close properly on object destruction
-   * @return False if BAM already closed or was never opened
+   * @return False if BAM already closed or was never opened, or if the last of the data could not be written
    */
   bool Close();
 

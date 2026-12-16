@@ -132,26 +132,10 @@ bool GenomicRegionCollection<T>::ReadBED(const std::string & file, const BamHead
     return false;
   }
 
-  // http://www.lemoda.net/c/gzfile-read/
-  while (1) {
-
-    int err;                    
-    char buffer[GZBUFFER];
-    gzgets(fp, buffer, GZBUFFER);
-    int bytes_read = strlen(buffer);
-
-    // get one line
-    if (bytes_read < GZBUFFER - 1) {
-      if (gzeof (fp)) break;
-      else {
-	const char * error_string;
-	error_string = gzerror (fp, &err);
-	if (err) {
-	  fprintf (stderr, "Error: %s.\n", error_string);
-	  exit (EXIT_FAILURE);
-	}
-      }
-    }
+  // read line by line. gzgets returns NULL at the end of the file (or on
+  // error), so a last line without a trailing newline is still processed
+  char buffer[GZBUFFER];
+  while (gzgets(fp, buffer, GZBUFFER) != NULL) {
 
     // prepare to loop through each field of BED line
     //size_t counter = 0;
@@ -162,15 +146,26 @@ bool GenomicRegionCollection<T>::ReadBED(const std::string & file, const BamHead
     if (line.find("#") != std::string::npos) 
       continue;
     
-    // read first three BED columns
-    iss_line >> chr >> pos1 >> pos2;
+    // read first three BED columns. Skip blank / incomplete / header lines
+    if (!(iss_line >> chr >> pos1 >> pos2))
+      continue;
+    if (chr == "track" || chr == "browser")
+      continue;
 
-    // construct the GenomicRegion
-    T gr(chr, pos1, pos2, hdr);
-    
-    if (gr.chr >= 0)
-      m_grv->push_back(gr);
+    // construct the GenomicRegion. Lines where the coordinates are
+    // not numbers (e.g. a column header) are skipped
+    try {
+      T gr(chr, pos1, pos2, hdr);
+      if (gr.chr >= 0)
+	m_grv->push_back(gr);
+    } catch (const std::exception&) {
+      std::cerr << "...skipping BED line that could not be parsed: " << line;
+      if (line.empty() || line[line.size() - 1] != '\n')
+	std::cerr << std::endl;
+    }
   }
+
+  gzclose(fp);
 
   return true;
 }
@@ -189,26 +184,10 @@ bool GenomicRegionCollection<T>::ReadVCF(const std::string & file, const BamHead
     return false;
   }
 
-  // http://www.lemoda.net/c/gzfile-read/
-  while (1) {
-
-    int err;                    
-    char buffer[GZBUFFER];
-    gzgets(fp, buffer, GZBUFFER);
-    int bytes_read = strlen(buffer);
-
-    // get one line
-    if (bytes_read < GZBUFFER - 1) {
-      if (gzeof (fp)) break;
-      else {
-	const char * error_string;
-	error_string = gzerror (fp, &err);
-	if (err) {
-	  fprintf (stderr, "Error: %s.\n", error_string);
-	  exit (EXIT_FAILURE);
-	}
-      }
-    }
+  // read line by line. gzgets returns NULL at the end of the file (or on
+  // error), so a last line without a trailing newline is still processed
+  char buffer[GZBUFFER];
+  while (gzgets(fp, buffer, GZBUFFER) != NULL) {
 
     // prepare to loop through each field of BED line
     std::string chr, pos;
@@ -233,6 +212,8 @@ bool GenomicRegionCollection<T>::ReadVCF(const std::string & file, const BamHead
     if (gr.chr >= 0) 
       m_grv->push_back(gr);
   }
+
+  gzclose(fp);
 
   return true;
 }
